@@ -190,6 +190,15 @@ app.post("/api/logout", (req, res) => {
   res.json({ ok: true });
 });
 
+// Public information pages for Personal Gmail Sorting.
+app.get("/email-sorting", (_, res) => {
+  res.sendFile(path.join(__dirname, "public", "email-sorting.html"));
+});
+
+app.get("/email-sorting/privacy", (_, res) => {
+  res.sendFile(path.join(__dirname, "public", "email-sorting-privacy.html"));
+});
+
 app.use(requireAuth);
 app.use(express.static(path.join(__dirname, "public"), { index: false }));
 
