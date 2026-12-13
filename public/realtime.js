@@ -158,10 +158,48 @@ async function meter(session, call, end = false) {
   }
 }
 
-function play(session, call, encoded) {
+const voiceLanguages = {
+  english: "en", mandarin: "zh", spanish: "es", french: "fr", german: "de",
+  italian: "it", japanese: "ja", korean: "ko", portuguese: "pt", russian: "ru"
+};
+
+// Only use a voice installed locally. Do not send translations to a second service.
+function playOnDevice(session, text) {
+  const synth = window.speechSynthesis;
+  const code = voiceLanguages[el.outputLanguage.value];
+  const voice = synth?.getVoices().find(v =>
+    v.localService && v.lang.toLowerCase().split(/[-_]/)[0] === code);
+  if (!voice) throw new Error("No matching local voice");
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.voice = voice;
+  utterance.lang = voice.lang;
+  utterance.rate = Number(el.speechSpeed.value);
+  notice("Using the device voice for reviewed translations.");
+  return new Promise((resolve, reject) => {
+    // Some Android engines do not fire an end event on cancel.
+    const timer = setTimeout(() => session.player?.stop(), 75_000);
+    function finish(error) {
+      clearTimeout(timer);
+      session.player = null;
+      if (error) reject(error);
+      else resolve();
+    }
+    utterance.onend = () => finish();
+    utterance.onerror = event => finish(event.error);
+    session.player = { stop() {
+      utterance.onend = utterance.onerror = null;
+      synth.cancel();
+      finish();
+    } };
+    synth.speak(utterance);
+  });
+}
+
+function play(session, call, encoded, text) {
   // Schedule each reviewed clip after the preceding one, independently of capture.
   session.playback = session.playback.then(async () => {
     if (meeting !== session || call.silent) return;
+    if (!encoded) return playOnDevice(session, text);
     const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
     const buffer = await session.context.decodeAudioData(bytes.buffer);
     if (meeting !== session || call.silent) return;
@@ -175,7 +213,7 @@ function play(session, call, encoded) {
     });
     session.player = null;
   }).catch(() => {
-    if (meeting === session) notice("Could not play the reviewed speech. Check audio permissions.");
+    if (meeting === session) notice("Speech unavailable. Check audio permissions or install a voice for the output language.");
   });
 }
 
@@ -192,6 +230,7 @@ function queueReview(session, call, block) {
     for (const name of ["language", "outputLanguage", "outputMode", "speechSpeed", "voiceGender"]) {
       form.append(name, el[name].value);
     }
+    if (session.deviceSpeech || call.silent) form.set("outputMode", "text-only");
     form.append("sourceContext", session.source);
     form.append("translationContext", session.translated);
     form.append("draft", block.draft);
@@ -207,13 +246,15 @@ function queueReview(session, call, block) {
     if (meeting !== session) return;
     session.source = (session.source + "\n" + result.source).slice(-1800);
     session.translated = (session.translated + "\n" + result.text).slice(-1800);
-    if (result.warning) notice(result.warning);
-    if (result.text && generation === clearId && (el.outputMode.value !== "speech-only" || result.warning)) {
+    if (result.useDeviceSpeech) session.deviceSpeech = true;
+    if (result.text && generation === clearId && (el.outputMode.value !== "speech-only" || session.deviceSpeech)) {
       const wait = (performance.now() - sentAt) / 1000;
       const tag = `${block.seconds}s setting · ${block.duration.toFixed(1)}s audio + ${wait.toFixed(1)}s review`;
       addTranslation(result.text, tag, result.source, block.draft);
     }
-    if (result.audio) play(session, call, result.audio);
+    if (result.text && el.outputMode.value !== "text-only" && (result.audio || session.deviceSpeech)) {
+      play(session, call, result.audio, result.text);
+    }
   }).catch(error => {
     if (session !== meeting) return;
     if (generation === clearId && block.draft && el.outputMode.value !== "speech-only") {
@@ -353,6 +394,7 @@ function start() {
   if (delay > 0) {
     try {
       meeting.context = new AudioContext({ sampleRate: 24000 });
+      window.speechSynthesis?.getVoices();
     } catch {
       return fail(meeting, "This browser cannot record review blocks. Try Live.");
     }
@@ -393,6 +435,7 @@ function reset(session) {
   if (meeting !== session) return;
   meeting = null;
   session.abort.abort();
+  session.player?.stop();
   session.context?.close().catch(() => {});
   setPhase("idle", "Ready");
 }

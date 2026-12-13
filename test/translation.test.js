@@ -139,3 +139,15 @@ test("errors never forward upstream key details", async t => {
   assert.equal(res.status, 401);
   assert.doesNotMatch(await res.text(), /server-key/);
 });
+
+test("review preserves text and requests device playback when speech is unavailable", async t => {
+  const { request } = await fixture(t, url => {
+    if (url.endsWith("/transcriptions")) return Response.json({ text: "還沒決定。" });
+    if (url.endsWith("/speech")) return new Response(null, { status: 404 });
+    return Response.json({ output: [{ content: [{ type: "output_text", text: "It was still undecided." }] }] });
+  });
+  const result = await (await request("review", block("speech-only"))).json();
+  assert.equal(result.useDeviceSpeech, true);
+  assert.equal(result.audio, undefined);
+  assert.equal(result.text, "It was still undecided.");
+});

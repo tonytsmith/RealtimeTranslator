@@ -169,7 +169,7 @@ export function installTranslationRoutes(app, options) {
         result.cost += speechCost;
         currentMonthlyUsage().estimatedUsd += speechCost;
       } catch {
-        result.warning = "Speech unavailable. The reviewed translation is shown below.";
+        result.useDeviceSpeech = true;
       }
     }
     res.json({ ...result, ...usage() });
