@@ -1,7 +1,7 @@
 const sampleRate = 24000;
 const frameMs = 40;
 
-export function wav(frames) {
+export function wav(frames, gain = 1) {
   const size = frames.length * 960 * 2;
   const bytes = new ArrayBuffer(size + 44);
   const view = new DataView(bytes);
@@ -21,23 +21,25 @@ export function wav(frames) {
   let offset = 44;
   for (const frame of frames) {
     for (let i = 0; i < frame.length; i++) {
-      view.setInt16(offset, Math.min(32767, Math.max(-32768, frame[i] * 32768)), true);
+      view.setInt16(offset, Math.min(32767, Math.max(-32768, frame[i] * gain * 32768)), true);
       offset += 2;
     }
   }
   return new Blob([bytes], { type: "audio/wav" });
 }
 
-function quiet(frame) {
+function level(frame) {
   let power = 0;
   for (const sample of frame) power += sample * sample;
-  return power / frame.length < 0.003 ** 2;
+  return Math.sqrt(power / frame.length);
 }
 
 // Use a sample clock. Pauses near the end make better cuts than mid-word
 // boundaries. Carry every remaining frame into the next block exactly once.
 export class Blocks {
   frames = [];
+  levels = [];
+  get currentLevel() { return this.levels.at(-1) || 0; }
   draft = "";
   constructor(seconds) {
     this.target = this.next = seconds;
@@ -46,11 +48,13 @@ export class Blocks {
 
   push(frame) {
     this.frames.push(frame);
+    this.levels.push(level(frame));
     if (this.elapsed < this.target) return;
     const end = this.frames.length;
+    const threshold = Math.min(0.003, Math.max(...this.levels) * 0.1);
     let run = 0;
     for (let i = end - 1; i >= end - 30; i--) {
-      run = quiet(this.frames[i]) ? run + 1 : 0;
+      run = this.levels[i] <= threshold ? run + 1 : 0;
       if (run >= 5) return this.take(i + 3);
     }
     return this.take(end);
@@ -58,11 +62,22 @@ export class Blocks {
 
   take(count = this.frames.length) {
     const frames = this.frames.splice(0, count);
+    const strongest = Math.max(...this.levels.splice(0, count));
     const seconds = this.target;
     const draft = this.draft.trim();
     this.target = this.next;
     this.draft = "";
-    if (!frames.length || (frames.every(quiet) && !draft)) return;
-    return { file: wav(frames), seconds, duration: count * frameMs / 1000, draft };
+    if (!frames.length) return;
+    const block = { seconds, duration: count * frameMs / 1000, draft };
+    // A quiet conference room is still valid audio. Only suppress a completely
+    // silent input. Bring up weak speech without clipping peaks or boosting loud audio.
+    if (!strongest && !draft) return { ...block, silent: true };
+    let gain = 1;
+    if (strongest > 0 && strongest < 0.02) {
+      let peak = 0;
+      for (const frame of frames) for (const sample of frame) peak = Math.max(peak, Math.abs(sample));
+      gain = Math.max(1, Math.min(48, 0.04 / strongest, 0.9 / peak));
+    }
+    return { ...block, file: wav(frames, gain) };
   }
 }

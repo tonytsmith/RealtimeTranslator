@@ -22,12 +22,37 @@ function notice(text = "") {
   el.notice.hidden = !text;
 }
 
+function feedback(text = "") {
+  el.feedback.textContent = text;
+  el.feedback.hidden = !text;
+}
+
+function clearDraft() {
+  el.draft.hidden = true;
+  el.draftText.textContent = "";
+  el.empty.hidden = Boolean(el.transcript.childElementCount);
+}
+
+async function listMics() {
+  const devices = await navigator.mediaDevices?.enumerateDevices();
+  const inputs = devices?.filter(d => d.kind === "audioinput" && d.deviceId && d.deviceId !== "default");
+  if (!inputs?.length) return;
+  const original = el.microphone.value;
+  el.microphone.replaceChildren(new Option("Device default", ""));
+  inputs.forEach((device, index) => {
+    el.microphone.add(new Option(device.label || `Microphone ${index + 1}`, device.deviceId));
+  });
+  if (inputs.some(d => d.deviceId === original)) el.microphone.value = original;
+}
+
 function updateUI() {
   const busy = phase !== "idle";
   const live = delay === 0;
   const speaking = el.outputMode.value !== "text-only";
   for (const field of [el.language, el.outputLanguage, el.outputMode, el.apiKey, el.saveKey,
     el.voiceGender, el.speechSpeed]) field.disabled = busy;
+  el.microphone.disabled = busy && phase !== "paused";
+  el.micRow.hidden = live || phase !== "listening";
   el.language.closest("label").hidden = live;
   el.direction.hidden = live;
   el.voiceSettings.hidden = live || !speaking;
@@ -117,6 +142,12 @@ function appendDraft(call, delta) {
   if (!delta) return;
   if (call.blocks) {
     call.blocks.draft += delta;
+    if (el.outputMode.value !== "speech-only") {
+      el.empty.hidden = true;
+      el.draft.hidden = false;
+      el.draftText.textContent = call.blocks.draft.trimStart();
+      el.draftText.scrollTop = el.draftText.scrollHeight;
+    }
     return;
   }
   if (el.outputMode.value === "speech-only") return;
@@ -217,10 +248,57 @@ function play(session, call, encoded, text) {
   });
 }
 
+async function readReview(response, showCaption) {
+  if (!response.headers.get("content-type")?.includes("application/x-ndjson")) return response.json();
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("The speech response ended early.");
+      buffer += value;
+      let end;
+      while ((end = buffer.indexOf("\n")) !== -1) {
+        const row = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (row.caption) showCaption(row);
+        else return row;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function queueReview(session, call, block) {
   if (!block) return;
+  if (block.silent) {
+    if (block.duration > 0.5) feedback("No microphone signal. Pause and check the microphone in Settings.");
+    return;
+  }
   const generation = clearId;
   const sentAt = performance.now();
+  const tag = `${block.seconds}s setting · ${block.duration.toFixed(1)}s audio`;
+  let displayed = false;
+  function showCaption(result) {
+    if (displayed || meeting !== session || generation !== clearId) return;
+    if (call === session.call && !call.blocks.draft) clearDraft();
+    if (!result.text) {
+      const language = el.outputLanguage.selectedOptions[0].text;
+      const message = {
+        "target-language": `Heard ${language}, which is already the output language.`,
+        "no-speech": "Audio arrived, but no words were recognized. Move closer or try another microphone."
+      }[result.outcome] || "The review returned no translation. Check the source language.";
+      feedback(message + (result.source && el.outputMode.value !== "speech-only" ? " Heard “" + result.source.slice(-150) + "”" : ""));
+      return;
+    }
+    feedback(result.outcome === "draft" ? "Review unavailable. Using the live translation." : "");
+    if (el.outputMode.value === "speech-only" && !session.deviceSpeech) return;
+    const wait = (performance.now() - sentAt) / 1000;
+    const label = result.outcome === "draft" ? "Live draft · " + tag : `${tag} + ${wait.toFixed(1)}s review`;
+    addTranslation(result.text, label, result.source, result.outcome === "draft" ? "" : block.draft);
+    displayed = true;
+  }
   session.pending++;
   updateStatus();
   // Finish reviews in order so the next request can use the corrected context.
@@ -236,32 +314,31 @@ function queueReview(session, call, block) {
     form.append("draft", block.draft);
     form.append("audio", block.file, "block.wav");
     const response = await readResponse(await fetch("/api/realtime-review", {
-      method: "POST", headers: session.headers, body: form,
+      method: "POST", headers: { ...session.headers, Accept: "application/x-ndjson" }, body: form,
       signal: AbortSignal.any([session.abort.signal, AbortSignal.timeout(80_000)])
     }));
-    const result = await response.json();
+    const result = await readReview(response, showCaption);
     if (meeting !== session) return;
     session.reviewCost += result.cost;
     showCost(session, result);
     if (meeting !== session) return;
-    session.source = (session.source + "\n" + result.source).slice(-1800);
-    session.translated = (session.translated + "\n" + result.text).slice(-1800);
-    if (result.useDeviceSpeech) session.deviceSpeech = true;
-    if (result.text && generation === clearId && (el.outputMode.value !== "speech-only" || session.deviceSpeech)) {
-      const wait = (performance.now() - sentAt) / 1000;
-      const tag = `${block.seconds}s setting · ${block.duration.toFixed(1)}s audio + ${wait.toFixed(1)}s review`;
-      addTranslation(result.text, tag, result.source, block.draft);
+    if (result.source) session.source = (session.source + "\n" + result.source).slice(-1800);
+    if (result.text && result.outcome !== "draft") {
+      session.translated = (session.translated + "\n" + result.text).slice(-1800);
     }
+    if (result.useDeviceSpeech) session.deviceSpeech = true;
+    showCaption(result);
     if (result.text && el.outputMode.value !== "text-only" && (result.audio || session.deviceSpeech)) {
       play(session, call, result.audio, result.text);
     }
   }).catch(error => {
     if (session !== meeting) return;
-    if (generation === clearId && block.draft && el.outputMode.value !== "speech-only") {
-      addTranslation(block.draft, "Live draft · review failed");
+    if ([401, 402, 429].includes(error.status)) return fail(session, error.message);
+    if (!displayed && block.draft) {
+      showCaption({ text: block.draft, outcome: "draft" });
+      if (el.outputMode.value !== "text-only") play(session, call, null, block.draft);
     }
-    if ([400, 401, 402, 403, 429].includes(error.status)) fail(session, error.message);
-    else notice(`Review failed. ${error.message}`);
+    notice(`${displayed ? "Review or speech interrupted" : "Review failed"}. ${error.message}`);
   }).finally(() => {
     session.pending--;
     if (session === meeting) updateStatus();
@@ -282,7 +359,21 @@ async function capture(session, call) {
   };
   call.processor.port.onmessage = ({ data }) => {
     if (session.call !== call || phase !== "listening") return;
-    queueReview(session, call, call.blocks.push(data));
+    const block = call.blocks.push(data);
+    // A fast attack and slower decay keep the meter readable between syllables.
+    const level = call.blocks.currentLevel;
+    const db = 20 * Math.log10(Math.max(level, 1e-6));
+    el.micLevel.value = Math.max(el.micLevel.value * 0.88, (db + 85) * 1.25);
+    if (level > 0) call.heardAudio = true;
+    if (!call.heardAudio && call.blocks.elapsed >= 2 && !call.inputWarned) {
+      call.inputWarned = true;
+      feedback("No microphone signal. Pause and check the microphone in Settings.");
+    }
+    if (call.inputWarned && call.heardAudio) {
+      call.inputWarned = false;
+      feedback();
+    }
+    queueReview(session, call, block);
     updateStatus();
     if (session.pending > 6) {
       notice("Review is falling behind. Let it finish, then try a longer delay.");
@@ -305,13 +396,21 @@ function onMessage(session, call, message) {
 async function connect(session) {
   const call = { billed: 0, abort: new AbortController() };
   session.call = call;
+  clearDraft();
+  feedback();
+  el.micLevel.value = 0;
   setPhase("connecting", "Connecting…");
   notice();
   try {
     if (session.context) await session.context.resume();
     if (session.call !== call) return;
     call.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, autoGainControl: true, noiseSuppression: true }
+      audio: {
+        channelCount: 1, echoCancellation: true, autoGainControl: true,
+        // Voice isolation can filter out a speaker across the room.
+        noiseSuppression: false,
+        ...(el.microphone.value ? { deviceId: { exact: el.microphone.value } } : {})
+      }
     });
     if (session.call !== call) {
       call.stream.getTracks().forEach(track => track.stop());
@@ -322,6 +421,8 @@ async function connect(session) {
     }, 35_000);
     const pc = call.pc = new RTCPeerConnection();
     const track = call.stream.getAudioTracks()[0];
+    el.micName.textContent = track.label || "Microphone";
+    listMics().catch(() => {});
     track.onended = () => {
       if (session.call === call) fail(session, "Microphone disconnected.");
     };
@@ -407,6 +508,7 @@ function disconnect(session, flush, silent) {
   if (!call) return;
   session.call = null;
   call.silent = silent;
+  clearDraft();
   clearTimeout(call.timeout);
   clearTimeout(call.disconnectTimer);
   clearInterval(call.timer);
@@ -472,7 +574,10 @@ for (const seconds of delays) {
   button.addEventListener("click", () => setDelay(seconds));
   el.delays.append(button);
 }
-el.settings.onclick = () => settings(el.preferences.hidden);
+el.settings.onclick = () => {
+  settings(el.preferences.hidden);
+  if (!el.preferences.hidden) listMics().catch(() => {});
+};
 el.apiKey.value = localStorage.getItem(keyName) || "";
 el.saveKey.checked = Boolean(el.apiKey.value);
 el.saveKey.onchange = () => {
@@ -486,6 +591,8 @@ el.clearBtn.onclick = () => {
   clearId++;
   el.transcript.replaceChildren();
   el.empty.hidden = false;
+  clearDraft();
+  feedback();
   if (meeting?.call) meeting.call.line = null;
 };
 window.addEventListener("pagehide", () => {

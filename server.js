@@ -162,7 +162,7 @@ app.get("/login", (req, res) => {
     return res.redirect("/");
   }
 
-  res.type("html").send(loginPage(req.query.error === "1"));
+  res.set("Cache-Control", "no-store").type("html").send(loginPage(req.query.error === "1"));
 });
 
 app.post("/login", (req, res) => {

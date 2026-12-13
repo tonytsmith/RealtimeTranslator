@@ -29,7 +29,10 @@ test("delay changes take effect on the next block without losing audio", async (
 
 test("cuts at pauses near the target, preserves the tail and skips silence", async () => {
   const b = new Blocks(5);
-  for (let i = 0; i < 125; i++) assert.equal(b.push(frame(0)), undefined);
+  for (let i = 0; i < 124; i++) assert.equal(b.push(frame(0)), undefined);
+  const silent = b.push(frame(0));
+  assert.equal(silent.silent, true);
+  assert.equal(silent.file, undefined);
   b.take();
   let first;
   for (let i = 0; i < 125; i++) first = b.push(frame(i >= 110 && i < 117 ? 0 : i / 200));
@@ -150,4 +153,70 @@ test("review preserves text and requests device playback when speech is unavaila
   assert.equal(result.useDeviceSpeech, true);
   assert.equal(result.audio, undefined);
   assert.equal(result.text, "It was still undecided.");
+});
+
+test("quiet speech under the previous threshold still produces a 15s WAV without a draft", async () => {
+  const capture = new Blocks(15);
+  const low = Float32Array.from({ length: 960 }, (_, i) => 0.0018 * Math.sin(2 * Math.PI * i / 120));
+  for (let i = 0; i < 374; i++) assert.equal(capture.push(low), undefined);
+  const block = capture.push(low);
+  assert.equal(block.duration, 15);
+  assert.equal(block.draft, "");
+  const view = new DataView(await block.file.arrayBuffer());
+  assert.equal(view.getUint32(40, true), 15 * 48000);
+  const peak = view.getInt16(44 + 2 * 30, true);
+  assert.ok(peak > 1000 && peak < 32767);
+});
+
+test("an empty transcription or skipped review keeps a live draft for both text and speech", async t => {
+  let source = "";
+  const { request } = await fixture(t, (url, options) => {
+    if (url.endsWith("/transcriptions")) return Response.json({ text: source });
+    if (url.endsWith("/speech")) return new Response(JSON.parse(options.body).input);
+    return Response.json({ output: [{ content: [{ type: "output_text", text: "[SKIP]" }] }] });
+  });
+  for (source of ["", "決定了。"]) {
+    const result = await (await request("review", block("text-and-speech"))).json();
+    assert.equal(result.outcome, "draft");
+    assert.equal(result.text, "The decision was made.");
+    assert.equal(Buffer.from(result.audio, "base64").toString(), result.text);
+  }
+});
+
+test("distinguishes unrecognized speech, English and Mandarin mixed with English", async t => {
+  let text;
+  const { request } = await fixture(t, url => url.endsWith("/transcriptions")
+    ? Response.json({ text, languages: [{ code: "en" }] })
+    : Response.json({ output: [{ content: [{ type: "output_text", text: "Let's watch YouTube." }] }] }));
+  const run = async input => {
+    text = input;
+    const data = block("text-only");
+    data.set("draft", "");
+    return (await request("review", data)).json();
+  };
+  assert.equal((await run("")).outcome, "no-speech");
+  assert.equal((await run("The meeting is starting.")).outcome, "target-language");
+  assert.equal((await run("我們來看 YouTube。")).text, "Let's watch YouTube.");
+});
+
+test("captions reach the browser before speech finishes", async t => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { request } = await fixture(t, async url => {
+    if (url.endsWith("/transcriptions")) return Response.json({ text: "下午三點開會。" });
+    if (url.endsWith("/speech")) { await delayed; return new Response("mp3"); }
+    return Response.json({ output: [{ content: [{ type: "output_text", text: "We meet at 3 PM." }] }] });
+  });
+  const fallback = setTimeout(() => release(), 3000);
+  const res = await request("review", block("text-and-speech"), { accept: "application/x-ndjson" });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  const first = JSON.parse((await reader.read()).value);
+  clearTimeout(fallback);
+  assert.equal(first.caption, true);
+  assert.equal(first.audio, undefined);
+  assert.equal(first.text, "We meet at 3 PM.");
+  release();
+  const last = JSON.parse((await reader.read()).value);
+  assert.equal(last.audio, Buffer.from("mp3").toString("base64"));
+  assert.equal(last.text, first.text);
 });

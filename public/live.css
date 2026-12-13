@@ -71,3 +71,10 @@ footer { padding-top: 16px; flex-wrap: wrap; font-size: .75rem; }
   #delays button { font-size: .84rem; }
   footer { gap: 4px; }
 }
+#micRow { margin-top: 6px; color: var(--muted); font-size: .8rem; }
+#micName { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#micLevel { width: 32%; min-width: 82px; height: 16px; accent-color: var(--accent); }
+#draft { margin-top: 12px; padding: 2px 10px; border-left: 2px solid var(--accent); }
+#draft .meta { color: var(--accent); }
+#draftText { overflow-wrap: anywhere; color: #d1dbe0; max-height: 6em; overflow: auto; }
+#feedback { margin-top: 10px; color: var(--warn); }

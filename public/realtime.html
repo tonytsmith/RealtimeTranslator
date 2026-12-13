@@ -17,6 +17,7 @@
         </button>
       </header>
       <section id="preferences" aria-label="Settings" hidden>
+        <label>Microphone<select id="microphone"><option value="">Device default</option></select></label>
         <label>Output<select id="outputMode">
           <option value="text-and-speech">Text and speech</option>
           <option value="text-only">Text only</option>
@@ -55,10 +56,19 @@
         </div>
         <progress id="progress" max="15" value="0" aria-label="Current block" hidden></progress>
         <div id="status" role="status">Ready</div>
+        <div class="line" id="micRow" hidden>
+          <span id="micName"></span>
+          <meter id="micLevel" aria-label="Microphone input level" min="0" max="100" value="0"></meter>
+        </div>
       </section>
       <div class="line transcript-heading">
         <h2>Translation</h2><button id="clearBtn">Clear</button>
       </div>
+      <aside id="draft" hidden>
+        <span class="meta">Live draft · awaiting review</span>
+        <div id="draftText"></div>
+      </aside>
+      <p id="feedback" role="status" hidden></p>
       <div id="notice" role="alert" hidden></div>
       <section id="transcript" aria-label="Translation history" aria-live="polite"></section>
       <p id="empty">Your translation will appear here.</p>
