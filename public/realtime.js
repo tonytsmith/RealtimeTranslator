@@ -1,294 +1,459 @@
-const els = {
-  language: document.getElementById("language"),
-  outputLanguage: document.getElementById("outputLanguage"),
-  outputMode: document.getElementById("outputMode"),
-  speechSpeed: document.getElementById("speechSpeed"),
-  startBtn: document.getElementById("startBtn"),
-  pauseBtn: document.getElementById("pauseBtn"),
-  pauseIcon: document.getElementById("pauseIcon"),
-  stopBtn: document.getElementById("stopBtn"),
-  clearBtn: document.getElementById("clearBtn"),
-  status: document.getElementById("status"),
-  transcript: document.getElementById("transcript"),
-  usage: document.getElementById("usage"),
-  remoteAudio: document.getElementById("remoteAudio")
-};
+import { Blocks } from "./blocks.js";
 
-const state = {
-  pc: null,
-  dataChannel: null,
-  stream: null,
-  running: false,
-  paused: false,
-  liveSegment: null,
-  liveText: ""
-};
+const el = Object.fromEntries([...document.querySelectorAll("[id]")].map(node => [node.id, node]));
+const keyName = "translator_openai_api_key";
+const delayName = "translator_delay_seconds";
+const delays = [0, 5, 10, 15, 20, 25, 30];
+let delay = Number(localStorage.getItem(delayName) ?? 15);
+if (!delays.includes(delay)) delay = 15;
+const languages = ["Mandarin", "English", "Spanish", "French", "German", "Italian",
+  "Japanese", "Korean", "Portuguese", "Russian", "Greek"];
+let meeting = null;
+let phase = "idle";
+let clearId = 0;
 
-function selectedVoiceGender() {
-  return document.querySelector('input[name="voiceGender"]:checked')?.value || "male";
+function settings(open) {
+  el.preferences.hidden = !open;
+  el.settings.setAttribute("aria-expanded", String(open));
 }
 
-function setStatus(text) {
-  els.status.textContent = text;
+function notice(text = "") {
+  el.notice.textContent = text;
+  el.notice.hidden = !text;
 }
 
-function setPauseButton(paused) {
-  els.pauseBtn.setAttribute("aria-label", paused ? "Resume" : "Pause");
-  els.pauseBtn.setAttribute("title", paused ? "Resume" : "Pause");
-  els.pauseIcon.textContent = paused ? "\u25b6" : "\u275a\u275a";
-}
-
-function setControlsDisabled(disabled) {
-  for (const control of [els.language, els.outputLanguage, els.outputMode, els.speechSpeed]) {
-    control.disabled = disabled;
+function updateUI() {
+  const busy = phase !== "idle";
+  const live = delay === 0;
+  const speaking = el.outputMode.value !== "text-only";
+  for (const field of [el.language, el.outputLanguage, el.outputMode, el.apiKey, el.saveKey,
+    el.voiceGender, el.speechSpeed]) field.disabled = busy;
+  el.language.closest("label").hidden = live;
+  el.direction.hidden = live;
+  el.voiceSettings.hidden = live || !speaking;
+  el.startBtn.hidden = busy;
+  el.startBtn.lastChild.textContent = speaking ? "Start with speech" : "Start text only";
+  el.pauseBtn.hidden = !["listening", "paused"].includes(phase);
+  el.pauseBtn.textContent = phase === "paused" ? "Resume" : "Pause";
+  el.stopBtn.hidden = !busy;
+  el.stopBtn.textContent = phase === "finishing" ? "Cancel playback" : "Stop";
+  el.progress.hidden = live || phase !== "listening";
+  el.mode.textContent = live ? "Live" : "Reviewed";
+  el.empty.textContent = el.outputMode.value === "speech-only"
+    ? "Speech only. Listen through your headphones."
+    : "Your translation will appear here.";
+  for (const button of el.delays.children) {
+    const seconds = Number(button.value);
+    button.disabled = busy && (live !== (seconds === 0) || phase === "finishing");
+    button.setAttribute("aria-pressed", String(delay === seconds));
   }
+  el.explanation.textContent = live
+    ? "Detects the spoken language automatically and translates immediately with no extra review."
+    : `Checks the live draft against about ${delay} seconds of recorded speech at a time. Review${speaking ? " and audio" : ""} add a little more time and cost.`;
+}
 
-  document.querySelectorAll('input[name="voiceGender"]').forEach((input) => {
-    input.disabled = disabled;
+function updateStatus() {
+  if (!meeting || phase !== "listening") return;
+  const blocks = meeting.call?.blocks;
+  const segments = [];
+  if (blocks) {
+    const sec = Math.floor(blocks.elapsed);
+    el.progress.max = blocks.target;
+    el.progress.value = blocks.elapsed;
+    segments.push(`Listening · ${sec} / ${blocks.target}s`);
+    if (blocks.next !== blocks.target) segments.push(`next ${blocks.next}s`);
+    if (meeting.pending) segments.push(meeting.pending === 1 ? "reviewing" : `${meeting.pending} in review`);
+  } else segments.push("Listening live");
+  const next = segments.join(" · ");
+  if (el.status.textContent !== next) el.status.textContent = next;
+}
+
+function setPhase(value, text) {
+  phase = value;
+  el.status.textContent = text;
+  updateUI();
+  updateStatus();
+}
+
+function setDelay(seconds) {
+  delay = seconds;
+  localStorage.setItem(delayName, String(delay));
+  const blocks = meeting?.call?.blocks;
+  if (blocks) {
+    blocks.next = delay;
+    if (!blocks.elapsed) blocks.target = delay;
+  }
+  updateUI();
+  updateStatus();
+}
+
+function addTranslation(text, tag, source, draft) {
+  const card = document.createElement("article");
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  meta.textContent = `${new Date().toLocaleTimeString()} · ${tag}`;
+  const content = document.createElement("div");
+  content.textContent = text;
+  card.append(meta, content);
+  if (source || draft) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = draft ? "Compare source and live draft" : "Show source";
+    details.append(summary);
+    for (const [name, value] of [["Source", source], ["Live draft (approx.)", draft]]) {
+      if (!value) continue;
+      const row = document.createElement("div");
+      row.textContent = name + "\n" + value;
+      details.append(row);
+    }
+    card.append(details);
+  }
+  el.empty.hidden = true;
+  el.transcript.prepend(card);
+  return content;
+}
+
+function appendDraft(call, delta) {
+  if (!delta) return;
+  if (call.blocks) {
+    call.blocks.draft += delta;
+    return;
+  }
+  if (el.outputMode.value === "speech-only") return;
+  if (!call.line || call.line.textContent.length >= 320 ||
+      (call.line.textContent.length > 65 && /[.!?。！？]\s*$/.test(call.line.textContent))) {
+    call.line = addTranslation("", "Live");
+  }
+  call.line.textContent += delta;
+}
+
+async function readResponse(response) {
+  if (response.ok) return response;
+  const data = await response.json().catch(() => ({}));
+  const message = response.status === 401 && data.error === "Authentication required."
+    ? "Login expired. Reload to sign in." : data.error || `Request failed (HTTP ${response.status}).`;
+  throw Object.assign(new Error(message), { status: response.status });
+}
+
+function showCost(session, data) {
+  if (session !== meeting) return;
+  const estimate = session.streamCost + session.reviewCost;
+  el.cost.textContent = `Est. $${estimate.toFixed(2)} · Month $${data.monthly.toFixed(2)} / $${data.limit.toFixed(2)}`;
+  if (data.exhausted) fail(session, "Monthly usage limit reached.");
+}
+
+async function meter(session, call, end = false) {
+  if (!call.id) return;
+  try {
+    const response = await readResponse(await fetch("/api/realtime-usage", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: call.id, end }), keepalive: end, signal: AbortSignal.timeout(8000)
+    }));
+    const data = await response.json();
+    session.streamCost += Math.max(0, data.streamTotal - call.billed);
+    call.billed = Math.max(call.billed, data.streamTotal);
+    showCost(session, data);
+  } catch (error) {
+    if (!end && session.call === call) fail(session, error.message);
+  }
+}
+
+function play(session, call, encoded) {
+  // Schedule each reviewed clip after the preceding one, independently of capture.
+  session.playback = session.playback.then(async () => {
+    if (meeting !== session || call.silent) return;
+    const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+    const buffer = await session.context.decodeAudioData(bytes.buffer);
+    if (meeting !== session || call.silent) return;
+    const source = session.context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(session.context.destination);
+    session.player = source;
+    await new Promise(resolve => {
+      source.onended = resolve;
+      source.start();
+    });
+    session.player = null;
+  }).catch(() => {
+    if (meeting === session) notice("Could not play the reviewed speech. Check audio permissions.");
   });
 }
 
-function addSegment(text, live = false) {
-  const trimmed = text.trim();
-  if (!trimmed && !live) return null;
-
-  const wrap = document.createElement("div");
-  wrap.className = live ? "segment live-segment" : "segment";
-
-  const label = document.createElement("small");
-  label.textContent = new Date().toLocaleTimeString();
-
-  const p = document.createElement("div");
-  p.textContent = trimmed;
-
-  wrap.append(label, p);
-  els.transcript.prepend(wrap);
-  return { wrap, p };
+function queueReview(session, call, block) {
+  if (!block) return;
+  const generation = clearId;
+  const sentAt = performance.now();
+  session.pending++;
+  updateStatus();
+  // Finish reviews in order so the next request can use the corrected context.
+  session.reviews = session.reviews.then(async () => {
+    if (session !== meeting) return;
+    const form = new FormData();
+    for (const name of ["language", "outputLanguage", "outputMode", "speechSpeed", "voiceGender"]) {
+      form.append(name, el[name].value);
+    }
+    form.append("sourceContext", session.source);
+    form.append("translationContext", session.translated);
+    form.append("draft", block.draft);
+    form.append("audio", block.file, "block.wav");
+    const response = await readResponse(await fetch("/api/realtime-review", {
+      method: "POST", headers: session.headers, body: form,
+      signal: AbortSignal.any([session.abort.signal, AbortSignal.timeout(80_000)])
+    }));
+    const result = await response.json();
+    if (meeting !== session) return;
+    session.reviewCost += result.cost;
+    showCost(session, result);
+    if (meeting !== session) return;
+    session.source = (session.source + "\n" + result.source).slice(-1800);
+    session.translated = (session.translated + "\n" + result.text).slice(-1800);
+    if (result.warning) notice(result.warning);
+    if (result.text && generation === clearId && (el.outputMode.value !== "speech-only" || result.warning)) {
+      const wait = (performance.now() - sentAt) / 1000;
+      const tag = `${block.seconds}s setting · ${block.duration.toFixed(1)}s audio + ${wait.toFixed(1)}s review`;
+      addTranslation(result.text, tag, result.source, block.draft);
+    }
+    if (result.audio) play(session, call, result.audio);
+  }).catch(error => {
+    if (session !== meeting) return;
+    if (generation === clearId && block.draft && el.outputMode.value !== "speech-only") {
+      addTranslation(block.draft, "Live draft · review failed");
+    }
+    if ([400, 401, 402, 403, 429].includes(error.status)) fail(session, error.message);
+    else notice(`Review failed. ${error.message}`);
+  }).finally(() => {
+    session.pending--;
+    if (session === meeting) updateStatus();
+  });
 }
 
-function beginLiveSegment() {
-  if (state.liveSegment) return;
-  state.liveText = "";
-  state.liveSegment = addSegment("", true);
-}
-
-function appendLiveText(delta) {
-  if (els.outputMode.value === "speech-only") return;
-  if (!delta) return;
-
-  beginLiveSegment();
-  state.liveText += delta;
-  if (state.liveSegment?.p) {
-    state.liveSegment.p.textContent = state.liveText.trimStart();
+async function capture(session, call) {
+  if (!session.workletLoaded) {
+    await session.context.audioWorklet.addModule("/mic-worklet.js");
+    session.workletLoaded = true;
   }
+  if (session.call !== call) return;
+  call.blocks = new Blocks(delay);
+  call.input = session.context.createMediaStreamSource(call.stream);
+  call.processor = new AudioWorkletNode(session.context, "mic-frames", { numberOfOutputs: 0 });
+  call.processor.onprocessorerror = () => {
+    if (session.call === call) fail(session, "Microphone processing failed. Start again.");
+  };
+  call.processor.port.onmessage = ({ data }) => {
+    if (session.call !== call || phase !== "listening") return;
+    queueReview(session, call, call.blocks.push(data));
+    updateStatus();
+    if (session.pending > 6) {
+      notice("Review is falling behind. Let it finish, then try a longer delay.");
+      stop();
+    }
+  };
+  call.input.connect(call.processor);
 }
 
-function finishLiveText(finalText = "") {
-  if (els.outputMode.value === "speech-only") {
-    state.liveText = "";
-    state.liveSegment = null;
-    return;
-  }
-
-  const text = (finalText || state.liveText).trim();
-  if (!text) {
-    state.liveSegment?.wrap?.remove();
-  } else if (state.liveSegment?.p) {
-    state.liveSegment.p.textContent = text;
-    state.liveSegment.wrap.classList.remove("live-segment");
-  } else {
-    addSegment(text);
-  }
-
-  state.liveText = "";
-  state.liveSegment = null;
-}
-
-function updateUsage(event) {
-  const usage = event?.response?.usage || event?.usage;
-  if (!usage) return;
-
-  const total = usage.total_tokens ?? usage.input_tokens + usage.output_tokens;
-  if (Number.isFinite(total)) {
-    els.usage.textContent = `Realtime usage: ${total.toLocaleString()} tokens reported for latest response.`;
-  }
-}
-
-function handleRealtimeEvent(event) {
-  switch (event.type) {
-    case "session.created":
-    case "session.updated":
-      setStatus("Realtime session ready. Speak when ready.");
-      break;
-    case "input_audio_buffer.speech_started":
-      setStatus("Listening...");
-      break;
-    case "input_audio_buffer.speech_stopped":
-      setStatus("Translating...");
-      break;
-    case "response.output_text.delta":
-    case "response.text.delta":
-    case "response.output_audio_transcript.delta":
-      appendLiveText(event.delta);
-      break;
-    case "response.output_text.done":
-    case "response.text.done":
-      finishLiveText(event.text);
-      break;
-    case "response.output_audio_transcript.done":
-      finishLiveText(event.transcript);
-      break;
-    case "response.done":
-      updateUsage(event);
-      setStatus(state.paused ? "Paused." : "Realtime translation running.");
-      break;
-    case "error":
-      setStatus(`Error: ${event.error?.message || "Realtime API error"}`);
-      break;
-    default:
-      break;
+function onMessage(session, call, message) {
+  if (session.call !== call) return;
+  let event;
+  try { event = JSON.parse(message.data); } catch { return; }
+  if (event.type === "session.output_transcript.delta") appendDraft(call, event.delta);
+  if (event.type === "error" || event.type === "session.closed") {
+    fail(session, event.error?.message || "The translation session ended. Start again.");
   }
 }
 
-function closeCurrentSession() {
-  if (state.dataChannel) {
-    state.dataChannel.close();
-  }
-
-  if (state.pc) {
-    state.pc.getSenders().forEach((sender) => sender.track?.stop());
-    state.pc.close();
-  }
-
-  if (state.stream) {
-    state.stream.getTracks().forEach((track) => track.stop());
-  }
-
-  els.remoteAudio.srcObject = null;
-  state.pc = null;
-  state.dataChannel = null;
-  state.stream = null;
-  state.running = false;
-  state.paused = false;
-  state.liveSegment = null;
-  state.liveText = "";
-  setPauseButton(false);
-  setControlsDisabled(false);
-}
-
-async function assertBackendReachable() {
-  const response = await fetch("/api/health", { cache: "no-store" });
-  if (!response.ok) {
-    throw new Error(`Backend health check returned ${response.status}`);
-  }
-}
-
-async function start() {
-  if (state.running) return;
-
+async function connect(session) {
+  const call = { billed: 0, abort: new AbortController() };
+  session.call = call;
+  setPhase("connecting", "Connecting…");
+  notice();
   try {
-    await assertBackendReachable();
-
-    state.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-        channelCount: 1
-      }
+    if (session.context) await session.context.resume();
+    if (session.call !== call) return;
+    call.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, autoGainControl: true, noiseSuppression: true }
     });
-
-    state.pc = new RTCPeerConnection();
-    state.pc.ontrack = (event) => {
-      els.remoteAudio.srcObject = event.streams[0];
-      els.remoteAudio.play().catch(() => {});
-    };
-
-    state.pc.onconnectionstatechange = () => {
-      if (!state.pc) return;
-      if (["failed", "disconnected", "closed"].includes(state.pc.connectionState)) {
-        setStatus(`Realtime connection ${state.pc.connectionState}.`);
-      }
-    };
-
-    for (const track of state.stream.getTracks()) {
-      state.pc.addTrack(track, state.stream);
+    if (session.call !== call) {
+      call.stream.getTracks().forEach(track => track.stop());
+      return;
     }
+    call.timeout = setTimeout(() => {
+      if (session.call === call) fail(session, "Could not connect. Check the network or try High Accuracy Live.");
+    }, 35_000);
+    const pc = call.pc = new RTCPeerConnection();
+    const track = call.stream.getAudioTracks()[0];
+    track.onended = () => {
+      if (session.call === call) fail(session, "Microphone disconnected.");
+    };
+    pc.addTrack(track, call.stream);
+    if (delay > 0) await capture(session, call);
+    if (session.call !== call) return;
 
-    state.dataChannel = state.pc.createDataChannel("oai-events");
-    state.dataChannel.addEventListener("open", () => {
-      setStatus("Realtime connection open. Speak when ready.");
-    });
-    state.dataChannel.addEventListener("message", (message) => {
-      try {
-        handleRealtimeEvent(JSON.parse(message.data));
-      } catch {
-        // Ignore non-JSON diagnostic messages.
+    pc.ontrack = ({ streams, track }) => {
+      if (session.call !== call || delay > 0 || el.outputMode.value === "text-only") return;
+      el.remoteAudio.srcObject = streams[0] || new MediaStream([track]);
+      el.remoteAudio.play().catch(() => {
+        if (session.call === call) {
+          el.remoteAudio.controls = true;
+          notice("Tap the audio player to enable speech.");
+        }
+      });
+    };
+    pc.onconnectionstatechange = () => {
+      if (session.call !== call) return;
+      if (["failed", "closed"].includes(pc.connectionState)) fail(session, "Connection lost. Start again.");
+      if (pc.connectionState === "disconnected") {
+        notice("Connection interrupted. Reconnecting…");
+        clearTimeout(call.disconnectTimer);
+        call.disconnectTimer = setTimeout(() => {
+          if (session.call === call && pc.connectionState === "disconnected") fail(session, "Connection lost. Start again.");
+        }, 8000);
+      } else if (pc.connectionState === "connected" && call.disconnectTimer) {
+        clearTimeout(call.disconnectTimer);
+        notice();
       }
-    });
-
-    const offer = await state.pc.createOffer();
-    await state.pc.setLocalDescription(offer);
-
-    const params = new URLSearchParams({
-      inputLanguage: els.language.value,
-      outputLanguage: els.outputLanguage.value,
-      outputMode: els.outputMode.value,
-      speechSpeed: els.speechSpeed.value,
-      voiceGender: selectedVoiceGender()
-    });
-
-    setStatus("Connecting to realtime translation...");
-    const response = await fetch(`/api/realtime-session?${params}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: offer.sdp
-    });
-
-    const answerSdp = await response.text();
-    if (!response.ok) {
-      throw new Error(answerSdp || "Failed to create realtime session.");
-    }
-
-    await state.pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-
-    state.running = true;
-    state.paused = false;
-    setPauseButton(false);
-    setControlsDisabled(true);
-    setStatus("Realtime translation running.");
+    };
+    const channel = call.channel = pc.createDataChannel("oai-events");
+    channel.onmessage = msg => onMessage(session, call, msg);
+    channel.onclose = () => {
+      if (session.call === call) fail(session, "Translation channel closed. Start again.");
+    };
+    channel.onopen = () => {
+      if (session.call !== call) return;
+      clearTimeout(call.timeout);
+      setPhase("listening", "Listening");
+    };
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const params = new URLSearchParams({ outputLanguage: el.outputLanguage.value });
+    const response = await readResponse(await fetch(`/api/realtime-session?${params}`, {
+      method: "POST", headers: { ...session.headers, "Content-Type": "application/sdp" },
+      body: offer.sdp, signal: call.abort.signal
+    }));
+    if (session.call !== call) return;
+    call.id = response.headers.get("X-Translation-Id");
+    call.timer = setInterval(() => meter(session, call), 10_000);
+    await pc.setRemoteDescription({ type: "answer", sdp: await response.text() });
   } catch (error) {
-    closeCurrentSession();
-    setStatus(`Error: ${error.message}`);
+    if (session.call === call) fail(session, error.message);
   }
+}
+
+function start() {
+  if (meeting) return;
+  const key = el.apiKey.value.trim();
+  if (el.saveKey.checked && key) localStorage.setItem(keyName, key);
+  else localStorage.removeItem(keyName);
+  settings(false);
+  el.cost.textContent = "Estimated session cost $0.00";
+  meeting = {
+    headers: key ? { "x-openai-api-key": key } : {},
+    abort: new AbortController(), reviews: Promise.resolve(), playback: Promise.resolve(),
+    pending: 0, streamCost: 0, reviewCost: 0, source: "", translated: ""
+  };
+  if (delay > 0) {
+    try {
+      meeting.context = new AudioContext({ sampleRate: 24000 });
+    } catch {
+      return fail(meeting, "This browser cannot record review blocks. Try Live.");
+    }
+  }
+  connect(meeting);
+}
+
+function disconnect(session, flush, silent) {
+  const call = session.call;
+  if (!call) return;
+  session.call = null;
+  call.silent = silent;
+  clearTimeout(call.timeout);
+  clearTimeout(call.disconnectTimer);
+  clearInterval(call.timer);
+  call.abort.abort();
+  call.stream?.getTracks().forEach(track => track.stop());
+  call.input?.disconnect();
+  call.processor?.port.close();
+  call.processor?.disconnect();
+  call.channel?.close();
+  call.pc?.close();
+  el.remoteAudio.srcObject = null;
+  el.remoteAudio.controls = false;
+  if (silent) session.player?.stop();
+  if (flush && call.blocks?.elapsed) queueReview(session, call, call.blocks.take());
+  return meter(session, call, true);
 }
 
 function pauseToggle() {
-  if (!state.running || !state.stream) return;
-
-  state.paused = !state.paused;
-  state.stream.getAudioTracks().forEach((track) => {
-    track.enabled = !state.paused;
-  });
-  setPauseButton(state.paused);
-  setStatus(state.paused ? "Paused." : "Realtime translation running.");
+  if (phase === "paused") return connect(meeting);
+  if (phase !== "listening") return;
+  disconnect(meeting, true, true);
+  setPhase("paused", "Paused · microphone off");
 }
 
-function stop() {
-  if (!state.running && !state.pc) return;
-  closeCurrentSession();
-  setStatus("Stopped.");
+function reset(session) {
+  if (meeting !== session) return;
+  meeting = null;
+  session.abort.abort();
+  session.context?.close().catch(() => {});
+  setPhase("idle", "Ready");
 }
 
-function clearText() {
-  els.transcript.textContent = "";
+function fail(session, message) {
+  if (meeting !== session) return;
+  disconnect(session, false, true);
+  reset(session);
+  notice(message);
+  if (/key/i.test(message)) settings(true);
 }
 
-function init() {
-  els.startBtn.addEventListener("click", start);
-  els.pauseBtn.addEventListener("click", pauseToggle);
-  els.stopBtn.addEventListener("click", stop);
-  els.clearBtn.addEventListener("click", clearText);
+async function stop() {
+  if (!meeting) return;
+  const session = meeting;
+  if (phase === "finishing") return reset(session);
+  const finalCost = disconnect(session, true, false);
+  setPhase("finishing", "Microphone off · finishing translation…");
+  await session.reviews;
+  await session.playback;
+  await finalCost;
+  reset(session);
 }
 
-init();
+for (const language of languages) {
+  el.language.add(new Option(language, language.toLowerCase()));
+  if (language !== "Greek") el.outputLanguage.add(new Option(language, language.toLowerCase()));
+}
+el.outputLanguage.value = "english";
+for (const seconds of delays) {
+  const button = document.createElement("button");
+  button.value = seconds;
+  button.textContent = seconds === 0 ? "Live" : `${seconds}s`;
+  button.addEventListener("click", () => setDelay(seconds));
+  el.delays.append(button);
+}
+el.settings.onclick = () => settings(el.preferences.hidden);
+el.apiKey.value = localStorage.getItem(keyName) || "";
+el.saveKey.checked = Boolean(el.apiKey.value);
+el.saveKey.onchange = () => {
+  if (!el.saveKey.checked) localStorage.removeItem(keyName);
+};
+el.startBtn.onclick = start;
+el.pauseBtn.onclick = pauseToggle;
+el.stopBtn.onclick = stop;
+el.outputMode.onchange = updateUI;
+el.clearBtn.onclick = () => {
+  clearId++;
+  el.transcript.replaceChildren();
+  el.empty.hidden = false;
+  if (meeting?.call) meeting.call.line = null;
+};
+window.addEventListener("pagehide", () => {
+  if (!meeting) return;
+  disconnect(meeting, false, true);
+  reset(meeting);
+});
+setPhase("idle", "Ready");
+fetch("/api/health", { cache: "no-store" }).then(readResponse).then(r => r.json()).then(data => {
+  if (!meeting && !data.serverKeyAvailable && !el.apiKey.value) {
+    settings(true);
+    el.status.textContent = "Enter an OpenAI API key in Settings.";
+  }
+}).catch(error => notice(error.message));

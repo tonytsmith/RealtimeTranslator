@@ -1,0 +1,73 @@
+:root {
+  color-scheme: dark;
+  --bg: #101518;
+  --panel: #192125;
+  --rule: #354147;
+  --muted: #afbdc4;
+  --accent: #79e1c5;
+  --warn: #ffb5a6;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #f4f7f8;
+  background: var(--bg);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body, h1, h2, p { margin: 0; }
+main { max-width: 740px; padding: 24px 18px; margin: auto; }
+header, .line, footer, .actions, nav, #voiceSettings, .languages, h1, button, .check {
+  display: flex; align-items: center; gap: 10px;
+}
+header, .line, footer, nav { justify-content: space-between; }
+h1 { font-size: 1.38rem; letter-spacing: -.04em; }
+h1 svg { color: var(--accent); width: 29px; }
+h2 { font-size: 1rem; letter-spacing: -.015em; }
+button, input, select {
+  min-width: 0; font: inherit; color: inherit; background: var(--bg);
+  border: 1px solid var(--rule); border-radius: 10px; min-height: 44px; padding: 8px 12px;
+}
+button, select, summary { cursor: pointer; }
+button { justify-content: center; font-weight: 600; }
+button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+button:disabled, select:disabled { cursor: default; opacity: .55; }
+:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+button:not(:disabled):hover { border-color: var(--accent); }
+#settings, #clearBtn { font-size: .88rem; font-weight: 500; color: var(--muted); padding: 6px; border-color: transparent; gap: 5px; }
+#settings[aria-expanded=true], #clearBtn, a, summary { color: var(--accent); }
+#preferences, .panel { background: var(--panel); border: 1px solid var(--rule); padding: 18px; border-radius: 18px; }
+#preferences { margin-top: 12px; display: grid; gap: 12px; }
+nav { justify-content: start; gap: 20px; font-size: .88rem; }
+label { display: grid; gap: 5px; color: var(--muted); font-size: .82rem; min-width: 0; flex: 1; }
+select, input { width: 100%; font-size: 1rem; color: #f4f7f8; }
+input[type=checkbox] { width: 18px; height: 18px; min-height: 0; accent-color: var(--accent); }
+.languages { margin: 16px 0 20px; align-items: end; gap: 14px; }
+.languages span { color: var(--accent); font-size: 1.3rem; margin-bottom: 9px; }
+.languages select { background: var(--panel); font-weight: 600; padding-left: 10px; }
+#mode { font-size: .8rem; color: var(--accent); font-weight: 600; }
+#delays { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; margin: 14px 0 10px; }
+#delays button { font-size: .92rem; padding: 2px; font-variant-numeric: tabular-nums; }
+#delays [aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: #183f37; }
+p, #status, footer, .meta, details, #notice { color: var(--muted); font-size: .88rem; }
+.actions { margin-top: 18px; }
+.actions button { flex: 1; min-height: 50px; }
+#startBtn, #pauseBtn { background: var(--accent); border-color: transparent; color: #102822; }
+#stopBtn { color: var(--warn); background: transparent; }
+#status { margin-top: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+progress { display: block; width: 100%; height: 6px; margin-top: 14px; accent-color: var(--accent); }
+.transcript-heading { margin-top: 18px; border-bottom: 1px solid var(--rule); }
+#notice { color: var(--warn); padding: 10px 0; }
+#empty { padding: 32px 0; text-align: center; }
+#transcript { max-height: 52vh; overflow: auto; overflow-anchor: none; }
+article { padding: 14px 0; border-bottom: 1px solid var(--rule); font-size: 1.13rem; line-height: 1.55; overflow-wrap: anywhere; }
+.meta { display: block; font-size: .78rem; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+details { margin-top: 10px; }
+details div { padding: 6px 0; white-space: pre-wrap; }
+footer { padding-top: 16px; flex-wrap: wrap; font-size: .75rem; }
+@media(max-width:480px) {
+  main { padding: 10px 14px; }
+  h1 { font-size: 1.17rem; gap: 7px; }
+  .languages { margin: 8px 0 16px; gap: 8px; }
+  .panel, #preferences { padding: 14px 12px; }
+  #delays { gap: 4px; }
+  #delays button { font-size: .84rem; }
+  footer { gap: 4px; }
+}
